@@ -3,6 +3,7 @@ import yfinance as yf
 import pandas as pd
 import numpy as np
 import requests
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from patterns import detect_patterns
 
 SP500_WEIGHTS = {
@@ -36,12 +37,27 @@ def get_sp500_tickers():
         ]
 
 @st.cache_data(ttl=3600)
+def get_russell2000_tickers():
+    # Representative baseline/fallback list of Russell 2000 small-cap symbols
+    return [
+        "AAON", "ACIW", "AMKR", "ARCB", "AVNT", "AZTA", "BDC", "BKNG", "BRKS", "CACI",
+        "CAR", "CASY", "CNK", "COLM", "CUBI", "CW", "CZR", "DEI", "ENS", "EXLS",
+        "FIBK", "FWRD", "GATX", "GEF", "GNTX", "GWRE", "HAFC", "HELE", "HFWA", "HIW",
+        "IBOC", "INGR", "IONS", "JBL", "KAI", "KBR", "KVUE", "LANC", "LSTR", "MGEE",
+        "MMS", "MSEX", "MSM", "MTDR", "NCNO", "NEOG", "NNN", "NWN", "NXST", "OGS",
+        "OXM", "PACW", "PZZA", "RBC", "RLI", "RPM", "SBH", "SFBS", "SJW", "SKX",
+        "SLGN", "SMP", "SOHO", "SRCL", "STAG", "STLD", "SWX", "TKR", "TNC", "TREX",
+        "UBA", "UMPQ", "UNF", "USM", "UTHR", "VMI", "WABC", "WGO", "WIT", "WK", "XHR"
+    ]
+
+@st.cache_data(ttl=3600)
 def score_equity_full(ticker_symbol, universe="sp500"):
     try:
         tk = yf.Ticker(ticker_symbol)
         info = tk.info or {}
         hist = tk.history(period="1y")
 
+        # Factor 1: Valuation (Forward PE vs Earnings Growth)
         fwd_pe = info.get("forwardPE")
         growth_dec = info.get("earningsGrowth")
         if fwd_pe is None or fwd_pe <= 0:
@@ -52,17 +68,21 @@ def score_equity_full(ticker_symbol, universe="sp500"):
             val_ratio = min(2.0, justified_pe / fwd_pe)
             f1 = clamp(50.0 * val_ratio)
 
+        # Factor 2: Analyst Consensus Mean
         rec_mean = info.get("recommendationMean")
         f2 = 50 if rec_mean is None else clamp(100.0 - ((rec_mean - 1.0) * 25.0))
 
+        # Factor 3: Recommendation Key Mapping
         rec_key = str(info.get("recommendationKey", "")).lower().strip()
         tech_map = {"strong_buy": 95, "buy": 75, "hold": 50, "sell": 25, "strong_sell": 5}
         f3 = tech_map.get(rec_key, 50)
 
+        # Factor 4: Governance & Risk Flags
         summary = str(info.get("longBusinessSummary", "")).lower()
         risk_flags = ["class action", "sec investigation", "department of justice"]
         f4 = 25 if any(flag in summary for flag in risk_flags) else 85
 
+        # Factor 5: Price Range Position (170-day window)
         if hist is None or len(hist) < 170:
             f5 = 50
         else:
@@ -71,13 +91,16 @@ def score_equity_full(ticker_symbol, universe="sp500"):
             pos_ratio = 0.5 if high_170 == low_170 else (last_close - low_170) / (high_170 - low_170)
             f5 = clamp(100.0 - (abs(pos_ratio - 0.5) * 100.0))
 
+        # Factor 6: Industry / Moat Sticky Keywords
         industry = str(info.get("industry", "")).lower()
         sticky_keywords = ["aerospace & defense", "software", "utilities", "healthcare", "semiconductors", "communications", "bonds", "credit", "etf"]
         f6 = 90 if any(k in industry for k in sticky_keywords) else 65
 
+        # Factor 7: Insider Ownership
         insiders = info.get("heldPercentInsiders")
         f7 = 40 if insiders is None else clamp(50.0 + ((insiders * 100.0) * 2.0))
 
+        # Factor 8: Free Cash Flow Yield
         fcf, mkt_cap = info.get("freeCashflow"), info.get("marketCap")
         if fcf is None or not mkt_cap or mkt_cap <= 0:
             f8 = 50
@@ -85,9 +108,11 @@ def score_equity_full(ticker_symbol, universe="sp500"):
             fcf_yield = (fcf / mkt_cap) * 100.0
             f8 = 95 if fcf_yield > 7.0 else (75 if fcf_yield > 4.0 else (55 if fcf_yield > 0.0 else 15))
 
+        # Factor 9: Institutional Ownership
         inst = info.get("heldPercentInstitutions")
         f9 = 40 if inst is None else (90 if (inst * 100.0) > 70.0 else (70 if (inst * 100.0) >= 40.0 else (50 if (inst * 100.0) >= 10.0 else 20)))
 
+        # Factor 10: Earnings Surprise History
         try:
             ed = tk.earnings_dates
             if ed is not None and not ed.empty:
@@ -103,6 +128,7 @@ def score_equity_full(ticker_symbol, universe="sp500"):
         except Exception:
             f10 = 50
 
+        # Factor 11: Balance Sheet Current Ratio
         f11 = 50
         try:
             bs = tk.balance_sheet
@@ -115,19 +141,16 @@ def score_equity_full(ticker_symbol, universe="sp500"):
         except Exception:
             pass
 
+        # Select weight dictionary dynamically based on universe selection
         weights = SP500_WEIGHTS if universe.lower() == "sp500" else RUSSELL_WEIGHTS
-
-        weighted_sum = (
-            (f1 * weights["f1"]) + (f2 * weights["f2"]) + (f3 * weights["f3"]) + (f4 * weights["f4"]) +
-            (f5 * weights["f5"]) + (f6 * weights["f6"]) + (f7 * weights["f7"]) + (f8 * weights["f8"]) +
-            (f9 * weights["f9"]) + (f10 * weights["f10"]) + (f11 * weights["f11"])
-        )
+        weighted_sum = sum(val * weights[k] for k, val in zip(weights.keys(), [f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11]))
+        
         master_grade = clamp(weighted_sum)
-        detected_setups = detect_patterns(hist)
+        detected_setups = detect_patterns(hist) if not hist.empty else []
         patterns_str = ", ".join(detected_setups) if detected_setups else "None"
 
         price = info.get("currentPrice", hist["Close"].iloc[-1] if not hist.empty else 0)
-        sector_name = info.get("sector", "Equities / Bonds")
+        sector_name = info.get("sector", "Equities")
         if not sector_name or sector_name == "Unknown":
             sector_name = "Fixed Income / ETF" if ticker_symbol in ["LQD", "VCIT", "HYG", "ANGL", "SPIB", "USIG", "TLT", "BND"] else "Equities"
 
@@ -138,11 +161,18 @@ def score_equity_full(ticker_symbol, universe="sp500"):
             "F1_Valuation": f1, "F2_Consensus": f2, "F5_RangePos": f5
         }
     except Exception:
-        return {
-            "Ticker": ticker_symbol, "Universe": universe.upper(), "Name": ticker_symbol, "Sector": "Error",
-            "Price": 0.0, "NC5_Master_Grade": 50, "Triggered_Patterns": "None", "Pattern_Count": 0,
-            "F1_Valuation": 50, "F2_Consensus": 50, "F5_RangePos": 50
-        }
+        return None
+
+def batch_score_universe(tickers, universe="sp500", max_workers=10):
+    """Scores a list of tickers in parallel using ThreadPoolExecutor for high performance."""
+    results = []
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        future_to_ticker = {executor.submit(score_equity_full, t, universe): t for t in tickers}
+        for future in as_completed(future_to_ticker):
+            res = future.result()
+            if res is not None:
+                results.append(res)
+    return pd.DataFrame(results)
 
 @st.cache_data(ttl=1800)
 def fetch_and_score_top_crypto(limit=10):
